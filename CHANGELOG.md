@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Fix: a voice turn can no longer stick on "MUSE IS THINKING..." forever.** When the `/chat/stream` acknowledgment names no message id, `ask()` used to close the turn and report success — so the answer callback never ran and the robot waited forever, even though the note reached Muse. It now fails loudly ("Muse did not acknowledge the message", with the ack body in the log) so the bubble shows the error instead of hanging, and the ack reader also accepts `reply_to_message_id`, like the Gadget SDK. A thrown exception in a voice turn fails the same way instead of stranding the bubble.
 - **Muse now uses the Portal's commands.** The Portal registers with the identity Meta's SDK uses (`linux` platform and model) and the display name **Portal**, so "my Portal" maps to it. Verified: Muse set an alarm and a timer on the Portal.
 - **Timers and alarms survive restarts** (saved to `files/timers.json`).
 - **A ringing timer interrupts** whatever is playing instead of waiting in the queue.

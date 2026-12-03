@@ -273,10 +273,21 @@ class TurnRouter {
   }
 }
 
-/** The message id from the /chat/stream acknowledgment: `message_id` or `result.message_id`. */
+/** The message id from the /chat/stream acknowledgment: `message_id` or `reply_to_message_id`,
+ * top-level or under `result` — the same two keys the Muse Gadget SDK's
+ * `_acknowledged_message_ids` accepts. Empty when the ack names no message. */
 fun ackMessageId(body: String): String = runCatching {
   val o = JSONObject(body)
-  (o.optJSONObject("result")?.optString("message_id")).orEmpty().ifEmpty { o.optString("message_id") }
+  val keys = listOf("message_id", "reply_to_message_id")
+  fun from(obj: JSONObject?): String {
+    if (obj == null) return ""
+    for (k in keys) {
+      val v = obj.optString(k)
+      if (v.isNotBlank()) return v
+    }
+    return ""
+  }
+  from(o.optJSONObject("result")).ifEmpty { from(o) }
 }.getOrDefault("")
 
 /** A 16-bit mono PCM recording as a WAV file, the format Muse transcribes. */
