@@ -6,13 +6,13 @@
          orb (MediaRecorder fallback) both need the microphone. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
+    <!-- Cleartext only ever goes to the Pebble bridge on loopback
+         (http://127.0.0.1:8787); the hub itself is loaded over https. -->
     <application
         android:allowBackup="true"
         android:icon="@mipmap/ic_launcher"
         android:label="Family Hub"
         android:supportsRtl="true"
-        <!-- Cleartext only ever goes to the Pebble bridge on loopback
-             (http://127.0.0.1:8787); the hub itself is loaded over https. -->
         android:usesCleartextTraffic="true"
         android:theme="@android:style/Theme.Material.NoActionBar">
 
