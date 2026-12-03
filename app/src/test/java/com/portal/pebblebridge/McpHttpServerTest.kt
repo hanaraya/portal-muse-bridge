@@ -2,17 +2,20 @@ package com.portal.pebblebridge
 
 import com.portal.pebblebridge.model.BridgeConfig
 import com.portal.pebblebridge.model.NoteStatus
+import com.portal.pebblebridge.muse.MuseLinkClient
 import com.portal.pebblebridge.muse.PortalAniClient
+import com.portal.pebblebridge.server.HubTurnHandler
+import com.portal.pebblebridge.server.HubTurnResult
 import com.portal.pebblebridge.server.McpHttpServer
 import com.portal.pebblebridge.state.BridgeRepository
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.URL
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.After
@@ -35,16 +38,31 @@ class McpHttpServerTest {
     testPort = java.net.ServerSocket(0).use { it.localPort }
     server = McpHttpServer(port = testPort)
     server.start(testScope)
+    waitForPort(testPort)
+  }
+
+  private fun waitForPort(port: Int) {
     val deadline = System.currentTimeMillis() + 5_000L
     while (System.currentTimeMillis() < deadline) {
       val ready = try {
-        java.net.Socket("127.0.0.1", testPort).use { true }
+        java.net.Socket("127.0.0.1", port).use { true }
       } catch (_: Exception) {
         false
       }
-      if (ready) break
-      delay(25)
+      if (ready) return
+      Thread.sleep(25)
     }
+  }
+
+  /** Starts a second server on a free port with the given stubbed hub-turn handler. */
+  private fun startStubbedHubServer(
+    handler: HubTurnHandler,
+  ): Pair<McpHttpServer, Int> {
+    val port = java.net.ServerSocket(0).use { it.localPort }
+    val stubServer = McpHttpServer(port = port, hubTurnHandler = handler)
+    stubServer.start(testScope)
+    waitForPort(port)
+    return stubServer to port
   }
 
   @After
@@ -253,6 +271,110 @@ class McpHttpServerTest {
     conn.outputStream.write(bytes)
     conn.outputStream.flush()
 
+    val statusCode = conn.responseCode
+    val stream = if (statusCode in 200..299) conn.inputStream else conn.errorStream
+    val body = stream?.bufferedReader()?.readText().orEmpty()
+    return HttpResponse(statusCode, body)
+  }
+
+  @Test
+  fun testHubTurnSuccessWithStubbedHandler() {
+    val (stubServer, stubPort) = startStubbedHubServer { _, _, onAnswer ->
+      onAnswer(MuseLinkClient.AnswerUpdate(heard = "", text = "Hello from Muse", done = true))
+      HubTurnResult.Accepted("msg-stub-1")
+    }
+    try {
+      val res = postJson(
+        "http://127.0.0.1:$stubPort/api/hub-turn",
+        JSONObject().put("text", "Hi Muse").toString()
+      )
+      assertEquals(200, res.statusCode)
+      val json = JSONObject(res.body)
+      assertTrue(json.getBoolean("ok"))
+      assertEquals("Hello from Muse", json.getString("answer"))
+      assertTrue(json.getBoolean("done"))
+      assertEquals("msg-stub-1", json.getString("messageId"))
+    } finally {
+      stubServer.stop()
+    }
+  }
+
+  @Test
+  fun testHubTurnWaitsForDelayedAnswer() {
+    val (stubServer, stubPort) = startStubbedHubServer { _, _, onAnswer ->
+      // The real link reports the answer asynchronously, after sendChat returns.
+      Thread {
+        Thread.sleep(300)
+        onAnswer(MuseLinkClient.AnswerUpdate(heard = "", text = "Late answer", done = true))
+      }.start()
+      HubTurnResult.Accepted("msg-stub-2")
+    }
+    try {
+      val res = postJson(
+        "http://127.0.0.1:$stubPort/api/hub-turn",
+        JSONObject().put("text", "Hi Muse").toString()
+      )
+      assertEquals(200, res.statusCode)
+      val json = JSONObject(res.body)
+      assertTrue(json.getBoolean("ok"))
+      assertEquals("Late answer", json.getString("answer"))
+      assertTrue(json.getBoolean("done"))
+    } finally {
+      stubServer.stop()
+    }
+  }
+
+  @Test
+  fun testHubTurnOfflineReturns502() {
+    // No MuseLinkClient.activeInstance in unit tests, so the default handler
+    // reports the link offline.
+    val res = postJson(
+      "http://127.0.0.1:$testPort/api/hub-turn",
+      JSONObject().put("text", "Hi Muse").toString()
+    )
+    assertEquals(502, res.statusCode)
+    val json = JSONObject(res.body)
+    assertFalse(json.getBoolean("ok"))
+    assertEquals("Muse link is offline", json.getString("error"))
+  }
+
+  @Test
+  fun testHubTurnEmptyTextReturns400() {
+    val res = postJson(
+      "http://127.0.0.1:$testPort/api/hub-turn",
+      JSONObject().put("text", "   ").toString()
+    )
+    assertEquals(400, res.statusCode)
+    assertFalse(JSONObject(res.body).getBoolean("ok"))
+  }
+
+  @Test
+  fun testHubStatus() {
+    val res = getJson("http://127.0.0.1:$testPort/api/hub-status")
+    assertEquals(200, res.statusCode)
+    val json = JSONObject(res.body)
+    assertTrue(json.getBoolean("ok"))
+    // No live link in unit tests.
+    assertFalse(json.getBoolean("linked"))
+    assertEquals(BridgeRepository.nodeId, json.getString("node_id"))
+  }
+
+  @Test
+  fun testHubLoopbackPredicate() {
+    assertTrue(McpHttpServer.isLoopbackAddress(InetAddress.getByName("127.0.0.1")))
+    assertTrue(McpHttpServer.isLoopbackAddress(InetAddress.getByName("::1")))
+    assertFalse(McpHttpServer.isLoopbackAddress(InetAddress.getByName("192.168.1.10")))
+    assertFalse(McpHttpServer.isLoopbackAddress(InetAddress.getByName("8.8.8.8")))
+    assertFalse(McpHttpServer.isLoopbackAddress(null))
+  }
+
+  private fun getJson(urlString: String): HttpResponse {
+    val url = URL(urlString)
+    val conn = (url.openConnection() as HttpURLConnection).apply {
+      requestMethod = "GET"
+      connectTimeout = 3000
+      readTimeout = 3000
+    }
     val statusCode = conn.responseCode
     val stream = if (statusCode in 200..299) conn.inputStream else conn.errorStream
     val body = stream?.bufferedReader()?.readText().orEmpty()

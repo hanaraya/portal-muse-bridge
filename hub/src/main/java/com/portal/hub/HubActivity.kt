@@ -11,6 +11,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -18,6 +19,8 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.ImageButton
 import android.widget.Toast
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Locale
 import org.json.JSONObject
 
@@ -29,12 +32,22 @@ import org.json.JSONObject
  * hub's Talk to Muse page (the WebView has no speech recognition of its
  * own on this device, so the hub's orb cannot hear here). The hub's orb
  * can still use its MediaRecorder fallback when the page asks for the mic.
+ *
+ * Talk to Muse runs through the Pebble bridge app on this same device, not
+ * the Pi: the page calls PortalMuse.ask(text, requestId) on the JS bridge
+ * below, the wrapper forwards the turn to the bridge's loopback channel
+ * (POST /api/hub-turn) and resolves window.__portalMuseResolve(requestId,
+ * result) with the bridge's JSON. The page never fetches http directly, so
+ * there is no mixed-content issue, and the bridge owns spoken replies — the
+ * page only displays the returned answer.
  */
 class HubActivity : Activity() {
 
     companion object {
         private const val HUB_URL = "https://family-learning-dashboard-portal.vercel.app"
         private const val MUSE_PATH = "/app/muse"
+        /** The Pebble bridge's local HTTP channel (loopback only, port 8787). */
+        private const val BRIDGE_BASE = "http://127.0.0.1:8787"
         private const val REQUEST_RECORD_AUDIO = 1
     }
 
@@ -90,6 +103,10 @@ class HubActivity : Activity() {
         }
 
         micButton.setOnClickListener { onMicTapped() }
+
+        // Before loadUrl: the hub's Talk to Muse page talks to the Pebble
+        // bridge through this interface (see PortalMuseBridge below).
+        webView.addJavascriptInterface(PortalMuseBridge(), "PortalMuse")
 
         if (savedInstanceState == null) {
             webView.loadUrl(HUB_URL)
@@ -169,6 +186,90 @@ class HubActivity : Activity() {
         webView.evaluateJavascript(js) { result ->
             if (result != "\"sent\"") {
                 Toast.makeText(this, "Couldn't send that to Muse — try typing it.", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    /**
+     * JS bridge for the hub's Talk to Muse page: PortalMuse.ask(text, requestId)
+     * sends one turn to the Pebble bridge over loopback HTTP, PortalMuse.ping
+     * (requestId) reports whether the bridge's Muse link is up. Each call
+     * resolves window.__portalMuseResolve(requestId, result) with the bridge's
+     * JSON, verbatim. The HTTP runs on a background thread (never the WebView
+     * thread); the resolve is posted back to the UI thread.
+     *
+     * Contract (bridge side: McpHttpServer):
+     * - ask  -> POST $BRIDGE_BASE/api/hub-turn {"text": "..."}
+     *          -> {"ok":true,"answer":"...","done":true,"messageId":"..."}
+     *          or {"ok":false,"error":"..."} (502 when the Muse link is offline)
+     *          or {"ok":true,"answer":"<partial>","done":false} on the bridge's
+     *          120 s cap — the turn continues and the bridge still speaks the
+     *          final answer; the page should not re-ask.
+     * - ping -> GET $BRIDGE_BASE/api/hub-status
+     *          -> {"ok":true,"linked":true,"node_id":"..."}
+     * The bridge owns spoken replies, so the page must only display the answer.
+     */
+    private inner class PortalMuseBridge {
+        @JavascriptInterface
+        fun ask(text: String, requestId: String) {
+            Thread { resolve(requestId, postHubTurn(text)) }.start()
+        }
+
+        @JavascriptInterface
+        fun ping(requestId: String) {
+            Thread { resolve(requestId, getHubStatus()) }.start()
+        }
+
+        private fun resolve(requestId: String, resultJson: String) {
+            // requestId is quoted; the bridge's JSON is embedded as-is (a JSON
+            // object literal is valid JS). A blank/failed body is never passed
+            // through — the helpers below always return a JSON object string.
+            val js = "window.__portalMuseResolve(${JSONObject.quote(requestId)}, $resultJson)"
+            webView.post { webView.evaluateJavascript(js, null) }
+        }
+
+        private fun postHubTurn(text: String): String {
+            return try {
+                val conn = (URL("$BRIDGE_BASE/api/hub-turn").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    connectTimeout = 3_000
+                    // Longer than the bridge's 120 s turn cap, so a slow-but-
+                    // complete answer still comes back on this same call.
+                    readTimeout = 130_000
+                    setRequestProperty("Content-Type", "application/json")
+                }
+                conn.outputStream.use {
+                    it.write(JSONObject().put("text", text).toString().toByteArray(Charsets.UTF_8))
+                }
+                readBridgeResponse(conn)
+            } catch (e: Exception) {
+                JSONObject().put("ok", false)
+                    .put("error", "Bridge unreachable: ${e.message}").toString()
+            }
+        }
+
+        private fun getHubStatus(): String {
+            return try {
+                val conn = (URL("$BRIDGE_BASE/api/hub-status").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 3_000
+                    readTimeout = 10_000
+                }
+                readBridgeResponse(conn)
+            } catch (e: Exception) {
+                JSONObject().put("ok", false)
+                    .put("error", "Bridge unreachable: ${e.message}").toString()
+            }
+        }
+
+        private fun readBridgeResponse(conn: HttpURLConnection): String {
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.bufferedReader()?.readText().orEmpty()
+            return body.ifBlank {
+                JSONObject().put("ok", false)
+                    .put("error", "Bridge returned HTTP $code").toString()
             }
         }
     }

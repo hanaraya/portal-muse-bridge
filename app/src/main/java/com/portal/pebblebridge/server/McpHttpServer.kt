@@ -1,13 +1,17 @@
 package com.portal.pebblebridge.server
 
+import com.portal.pebblebridge.model.LinkState
 import com.portal.pebblebridge.model.NoteStatus
 import com.portal.pebblebridge.model.VoiceNote
 import com.portal.pebblebridge.muse.MuseDeliveryClient
+import com.portal.pebblebridge.muse.MuseLinkClient
 import com.portal.pebblebridge.muse.PortalAniClient
+import com.portal.pebblebridge.muse.Speaker
 import com.portal.pebblebridge.state.BridgeRepository
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -15,22 +19,70 @@ import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+
+/** Outcome of running one hub turn through the Muse link. */
+sealed interface HubTurnResult {
+  /** The message was accepted; its answer arrives through onAnswer. */
+  data class Accepted(val messageId: String) : HubTurnResult
+  /** The Muse link is not online; the HTTP layer answers 502. */
+  data object Offline : HubTurnResult
+  /** Sending the message failed; the HTTP layer answers 502 with [error]. */
+  data class Failed(val error: String) : HubTurnResult
+}
+
+/**
+ * Runs one hub turn: sends [text] to Muse and reports the answer through [onAnswer].
+ * The default implementation uses the live gadget link ([MuseLinkClient.activeInstance]);
+ * tests inject a stub. The [sessionId] is the bridge's configured Muse session, so hub
+ * turns land in the same conversation as hold-to-talk voice notes.
+ */
+typealias HubTurnHandler = suspend (
+  text: String,
+  sessionId: String,
+  onAnswer: (MuseLinkClient.AnswerUpdate) -> Unit,
+) -> HubTurnResult
 
 class McpHttpServer(
   private val port: Int = 8787,
   private val deliveryClient: MuseDeliveryClient = MuseDeliveryClient(),
+  private val hubTurnHandler: HubTurnHandler = DefaultHubTurnHandler,
 ) {
 
   companion object {
     const val MAX_BODY_BYTES = 1024 * 1024 // 1 MB payload protection against OOM
+    /** How long a hub turn waits for Muse's finished answer before answering with a partial. */
+    const val HUB_TURN_TIMEOUT_MS = 120_000L
+
+    /**
+     * The hub channel is loopback-only: only the Family Hub wrapper on this same
+     * device may use it. Unit-testable on its own because the accepted socket's
+     * remote address is what gets checked.
+     */
+    fun isLoopbackAddress(address: InetAddress?): Boolean = address?.isLoopbackAddress == true
+
+    /** The live-link hub turn: offline unless the gadget link is connected, else sendChat. */
+    val DefaultHubTurnHandler: HubTurnHandler = { text, sessionId, onAnswer ->
+      val link = MuseLinkClient.activeInstance
+      if (link == null || link.linkState.value != LinkState.CONNECTED_ONLINE) {
+        HubTurnResult.Offline
+      } else {
+        link.sendChat(text, sessionId, onAnswer).fold(
+          onSuccess = { HubTurnResult.Accepted(it) },
+          onFailure = { HubTurnResult.Failed(it.message ?: "Failed to send to Muse") },
+        )
+      }
+    }
   }
 
   private var serverSocket: ServerSocket? = null
@@ -208,6 +260,18 @@ class McpHttpServer(
         sendResponse(out, 405, "Method Not Allowed", notAllowed.toString(), "application/json")
       }
 
+      // Family Hub channel (loopback only — see handleHubTurn/handleHubStatus).
+      // The hub page never fetches http directly, so there is no mixed-content
+      // issue: the wrapper's native code does the HTTP and returns the result
+      // to the page through its JS bridge.
+      path == "/api/hub-turn" && method == "POST" -> {
+        handleHubTurn(client.inetAddress, body, out)
+      }
+
+      path == "/api/hub-status" && method == "GET" -> {
+        handleHubStatus(client.inetAddress, out)
+      }
+
       else -> {
         val notFound = JSONObject().apply {
           put("ok", false)
@@ -277,6 +341,104 @@ class McpHttpServer(
     }
     val statusCode = if (note.status != NoteStatus.FAILED) 200 else 502
     sendResponse(out, statusCode, if (statusCode == 200) "OK" else "Bad Gateway", res.toString(), "application/json")
+  }
+
+  /**
+   * One Family Hub turn: POST /api/hub-turn {"text": "..."}.
+   *
+   * Loopback only — the server socket itself still binds all interfaces (the
+   * Pebble/MCP channel needs the LAN), so the peer address is checked here.
+   * The turn runs on the bridge's configured Muse session, the same
+   * conversation as hold-to-talk voice notes. The bridge owns spoken replies:
+   * the finished answer is read aloud here via [Speaker]; the hub page only
+   * displays the returned text and must not speak it itself.
+   *
+   * Edge case: if Muse's finished answer has not arrived within
+   * [HUB_TURN_TIMEOUT_MS], the HTTP turn answers {"ok":true, "done":false}
+   * with the partial text so far — but the turn keeps running on the link,
+   * and the onAnswer callback below still speaks the final answer when it
+   * completes. The hub page should treat done:false as "still thinking" and
+   * wait for a follow-up status check rather than re-asking.
+   */
+  private suspend fun handleHubTurn(peer: InetAddress?, body: String, out: OutputStream) {
+    if (!isLoopbackAddress(peer)) {
+      sendResponse(out, 403, "Forbidden", "{\"ok\":false,\"error\":\"Loopback only\"}", "application/json")
+      return
+    }
+    val text = try {
+      JSONObject(body).optString("text", "")
+    } catch (_: Exception) {
+      ""
+    }
+    if (text.isBlank()) {
+      sendResponse(out, 400, "Bad Request", "{\"ok\":false,\"error\":\"Empty text\"}", "application/json")
+      return
+    }
+
+    // The answer callback runs on the link's own coroutine, so the latest text
+    // and the finished signal cross threads through atomics.
+    val latestText = AtomicReference("")
+    val finished = CompletableDeferred<HubAnswer>()
+    val sessionId = BridgeRepository.config.value.museSessionId
+    val result = try {
+      hubTurnHandler(text, sessionId) { u ->
+        latestText.set(u.text)
+        if (u.done) {
+          finished.complete(HubAnswer(u.text, mergedInto = u.mergedInto))
+          // Speak the finished answer even if the HTTP turn below already
+          // timed out: the turn continues on the link after the response.
+          if (u.mergedInto == null && u.text.isNotBlank()) Speaker.speakIfEnabled(u.text)
+        }
+      }
+    } catch (e: Exception) {
+      HubTurnResult.Failed(e.message ?: "Failed to send to Muse")
+    }
+
+    when (result) {
+      is HubTurnResult.Offline -> {
+        sendResponse(out, 502, "Bad Gateway", "{\"ok\":false,\"error\":\"Muse link is offline\"}", "application/json")
+        return
+      }
+      is HubTurnResult.Failed -> {
+        val errJson = JSONObject().apply {
+          put("ok", false)
+          put("error", result.error)
+        }
+        sendResponse(out, 502, "Bad Gateway", errJson.toString(), "application/json")
+        return
+      }
+      is HubTurnResult.Accepted -> {
+        // Fall through and wait for the finished answer below.
+      }
+    }
+    val accepted = result as HubTurnResult.Accepted
+
+    val final = withTimeoutOrNull(HUB_TURN_TIMEOUT_MS) { finished.await() }
+    val res = JSONObject().apply {
+      put("ok", true)
+      put("answer", final?.text ?: latestText.get())
+      put("done", final != null)
+      put("messageId", accepted.messageId)
+      final?.mergedInto?.let { put("mergedInto", it) }
+    }
+    sendResponse(out, 200, "OK", res.toString(), "application/json")
+  }
+
+  /** The finished answer of one hub turn (mergedInto: Muse folded it into a later turn). */
+  private data class HubAnswer(val text: String, val mergedInto: String? = null)
+
+  /** GET /api/hub-status — loopback only. Whether the gadget link is up, and this device's node id. */
+  private fun handleHubStatus(peer: InetAddress?, out: OutputStream) {
+    if (!isLoopbackAddress(peer)) {
+      sendResponse(out, 403, "Forbidden", "{\"ok\":false,\"error\":\"Loopback only\"}", "application/json")
+      return
+    }
+    val res = JSONObject().apply {
+      put("ok", true)
+      put("linked", MuseLinkClient.activeInstance?.linkState?.value == LinkState.CONNECTED_ONLINE)
+      put("node_id", BridgeRepository.nodeId)
+    }
+    sendResponse(out, 200, "OK", res.toString(), "application/json")
   }
 
   private suspend fun handleMcp(
