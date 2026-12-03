@@ -115,25 +115,33 @@ object Assistant {
     scope.launch {
       val link = MuseLinkClient.activeInstance
       if (link == null) { History.update(id) { it.copy(status = HistoryEntry.Status.FAILED) }; fail("MUSE IS OFFLINE"); return@launch }
-      val result = link.ask(null, pcmToWav(audio, SAMPLE_RATE), BridgeRepository.config.value.museSessionId) { u ->
-        if (u.heard.isNotBlank()) History.update(id) { it.copy(question = u.heard) }
-        when {
-          u.mergedInto != null -> {
-            History.update(id) { it.copy(status = HistoryEntry.Status.MERGED) }
-            _state.value = State.Idle
+      // A thrown exception must fail the turn like a failed Result: without this, the
+      // coroutine dies, the answer callback never runs, and the robot stays on
+      // "MUSE IS THINKING..." forever.
+      val result = try {
+        link.ask(null, pcmToWav(audio, SAMPLE_RATE), BridgeRepository.config.value.museSessionId) { u ->
+          if (u.heard.isNotBlank()) History.update(id) { it.copy(question = u.heard) }
+          when {
+            u.mergedInto != null -> {
+              History.update(id) { it.copy(status = HistoryEntry.Status.MERGED) }
+              _state.value = State.Idle
+            }
+            u.done && u.text.isBlank() -> {
+              History.update(id) { it.copy(status = HistoryEntry.Status.NO_ANSWER) }
+              fail("NO ANSWER FROM MUSE")
+            }
+            u.done -> {
+              // The finished answer plays through the queue (shown + spoken), like any other.
+              History.update(id) { it.copy(answer = u.text, status = HistoryEntry.Status.ANSWERED, played = false) }
+              _state.value = State.Idle
+              Playback.enqueue(id, force = true, front = true)
+            }
+            else -> _state.value = State.Thinking(u.heard)
           }
-          u.done && u.text.isBlank() -> {
-            History.update(id) { it.copy(status = HistoryEntry.Status.NO_ANSWER) }
-            fail("NO ANSWER FROM MUSE")
-          }
-          u.done -> {
-            // The finished answer plays through the queue (shown + spoken), like any other.
-            History.update(id) { it.copy(answer = u.text, status = HistoryEntry.Status.ANSWERED, played = false) }
-            _state.value = State.Idle
-            Playback.enqueue(id, force = true, front = true)
-          }
-          else -> _state.value = State.Thinking(u.heard)
         }
+      } catch (e: Exception) {
+        Log.w(TAG, "voice turn failed", e)
+        Result.failure<String>(e)
       }
       result.onFailure {
         History.update(id) { it.copy(status = HistoryEntry.Status.FAILED) }
