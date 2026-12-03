@@ -716,10 +716,23 @@ class MuseLinkClient(
       router.close(turn)
       return@withContext Result.failure(IOException("Muse refused the message: HTTP ${request.status}"))
     }
-    val messageId = ackMessageId(request.body.toString("UTF-8"))
-    if (messageId.isEmpty() || onAnswer == null) {
+    val ackBody = request.body.toString("UTF-8")
+    val messageId = ackMessageId(ackBody)
+    if (onAnswer == null) {
+      // Fire-and-forget send: the message was accepted and nobody is waiting for its answer.
       router.close(turn)
       return@withContext Result.success(messageId)
+    }
+    if (messageId.isEmpty()) {
+      // The message was accepted (HTTP 2xx) but the acknowledgment names no message id, so
+      // there is nothing for /chat/subscribe events to attach to. Fail here — like the Gadget
+      // SDK, which raises "Muse chat acknowledgement omitted the user message ID" — instead
+      // of succeeding silently: succeeding would leave the caller waiting on an answer that
+      // can never arrive (the turn is closed, so the router drops its events) and the Portal
+      // stuck on "MUSE IS THINKING..." forever.
+      router.close(turn)
+      Log.w(TAG, "Muse accepted the message but the ack names no message id; ack body: ${ackBody.take(500)}")
+      return@withContext Result.failure(IOException("Muse did not acknowledge the message"))
     }
     router.acknowledged(turn, messageId)
     scope.launch { followAnswer(turn, onAnswer) }

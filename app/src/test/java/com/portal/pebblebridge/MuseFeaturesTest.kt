@@ -17,6 +17,7 @@ import com.portal.pebblebridge.muse.pcmToWav
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Calendar
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -197,7 +198,60 @@ class MuseFeaturesTest {
   @Test fun `ack message id is read from either shape`() {
     assertEquals("a", ackMessageId("""{"message_id":"a"}"""))
     assertEquals("b", ackMessageId("""{"result":{"message_id":"b"}}"""))
+    // The Gadget SDK also accepts reply_to_message_id as the acknowledged id.
+    assertEquals("c", ackMessageId("""{"reply_to_message_id":"c"}"""))
+    assertEquals("d", ackMessageId("""{"result":{"reply_to_message_id":"d"}}"""))
+    assertEquals("e", ackMessageId("""{"result":{"message_id":"e","reply_to_message_id":"f"}}"""))
+    // An ack that names no message at all carries no id to follow.
+    assertEquals("", ackMessageId("""{"accepted":true}"""))
+    assertEquals("", ackMessageId("{}"))
     assertEquals("", ackMessageId("not json"))
+  }
+
+  /**
+   * Drives one ask() against a fake Noise session: feeds the /chat/stream acknowledgment
+   * (stream 1, the first stream a fresh transport opens) and returns ask()'s result.
+   * The ack is the only frame the fake VM sends, so no answer is ever collected.
+   */
+  private fun askWithAck(ackBody: String): Result<String> {
+    val key1 = ByteArray(32) { 0x55.toByte() }
+    val key2 = ByteArray(32) { 0x66.toByte() }
+    val clientTransport = com.portal.pebblebridge.muse.NoiseTransport(
+      com.portal.pebblebridge.muse.CipherState().apply { initializeKey(key1) },
+      com.portal.pebblebridge.muse.CipherState().apply { initializeKey(key2) },
+    )
+    val ws = FakeWebSocket()
+    val client = com.portal.pebblebridge.muse.MuseLinkClient()
+    // Control/subscribe ids far from 1, so they can't collide with ask()'s stream.
+    client.attachSessionForTesting(ws, clientTransport, controlStreamId = 10L, registerId = "reg-ask", subscribeStreamId = 20L)
+    var result: Result<String>? = null
+    val t = Thread { runBlocking { result = client.ask("hello", null, "") { } } }
+    t.start()
+    val deadline = System.currentTimeMillis() + 5_000L
+    while (ws.sentFrames.isEmpty() && System.currentTimeMillis() < deadline) Thread.sleep(20)
+    assertTrue("ask should send the /chat/stream request", ws.sentFrames.isNotEmpty())
+    client.handleInboundFrame(
+      com.portal.pebblebridge.muse.ServiceFrame(
+        1L,
+        com.portal.pebblebridge.muse.ServiceFramePayload.Resp(
+          com.portal.pebblebridge.muse.ApplicationResponse(
+            status = 200, body = ackBody.toByteArray(Charsets.UTF_8), endBody = true,
+          ),
+        ),
+      )
+    )
+    t.join(5_000L)
+    return result ?: Result.failure(IllegalStateException("ask() did not return"))
+  }
+
+  @Test fun `ask fails when the ack names no message id, and succeeds when it does`() {
+    // No id in the ack: failing loudly beats succeeding and stranding the caller on
+    // "MUSE IS THINKING..." forever (the answer callback is never launched).
+    assertTrue(askWithAck("""{"accepted":true}""").isFailure)
+    assertTrue(askWithAck("{}").isFailure)
+    assertEquals("u1", askWithAck("""{"message_id":"u1"}""").getOrNull())
+    assertEquals("u2", askWithAck("""{"result":{"message_id":"u2"}}""").getOrNull())
+    assertEquals("u3", askWithAck("""{"result":{"reply_to_message_id":"u3"}}""").getOrNull())
   }
 
   @Test fun `wav header describes 16 kHz mono 16-bit PCM`() {
